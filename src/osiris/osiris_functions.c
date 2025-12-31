@@ -110,7 +110,7 @@ static __thread char s_extractedName[128];
 
 /* Diagnostic counter for extract_func_name */
 static int s_extractDiagCount = 0;
-#define MAX_EXTRACT_DIAG 20
+#define MAX_EXTRACT_DIAG 999999  /* Effectively unlimited - log everything */
 
 static const char *extract_func_name_from_def(void *funcDef) {
     if (!funcDef) return NULL;
@@ -305,7 +305,7 @@ void osi_func_cache(const char *name, uint32_t funcId, uint8_t arity, uint8_t ty
 
 // Diagnostic counter to limit verbose logging
 static int s_diagLogCount = 0;
-static const int MAX_DIAG_LOGS = 20;
+static const int MAX_DIAG_LOGS = 999999;  /* Effectively unlimited - log all queries */
 
 int osi_func_cache_by_id(uint32_t funcId) {
     /* Need both the function pointer and the manager instance */
@@ -340,20 +340,44 @@ int osi_func_cache_by_id(uint32_t funcId) {
         /* extract_func_name_from_def now uses safe memory APIs */
         const char *name = extract_func_name_from_def(funcDef);
         if (name && name[0]) {
-            /* Safely read arity from offset 0x20 (ParamCount from Ghidra analysis) */
-            uint32_t paramCount = 0;
-            if (!safe_memory_read_u32((mach_vm_address_t)funcDef + 0x20, &paramCount)) {
-                paramCount = 0;
-            }
-            uint8_t arity = (paramCount <= 20) ? (uint8_t)paramCount : 0;
+            /* Read arity from FunctionSignature->OutParamList.Count
+             * FunctionSignature layout (ARM64):
+             *   +0x00: VMT (8 bytes)
+             *   +0x08: Name (8 bytes)
+             *   +0x10: Params (8 bytes)
+             *   +0x18: OutParamList.Params pointer (8 bytes)
+             *   +0x20: OutParamList.Count (4 bytes)
+             */
+            void *signature = NULL;
+            uint32_t outParamCount = 0;
+            uint8_t arity = 0;
 
-            /* Type is not directly in this struct - default to 0 (unknown) */
+            // Read Signature pointer from funcDef + 0x18
+            if (safe_memory_read_pointer((mach_vm_address_t)funcDef + 0x18, &signature) && signature) {
+                // Read OutParamList.Count from signature + 0x20
+                if (safe_memory_read_u32((mach_vm_address_t)signature + 0x20, &outParamCount)) {
+                    arity = (outParamCount <= 20) ? (uint8_t)outParamCount : 0;
+                }
+            }
+
+            /* Read Type from funcDef + 0x24 (FunctionType enum after NodeRef)
+             * OsiFunctionDef layout (ARM64):
+             *   +0x00: VMT (8 bytes)
+             *   +0x08: Line, Unknown1, Unknown2, padding (16 bytes)
+             *   +0x18: Signature (8 bytes)
+             *   +0x20: NodeRef.Id (4 bytes)
+             *   +0x24: Type (4 bytes)
+             */
+            uint32_t funcTypeValue = 0;
             uint8_t type = 0;
+            if (safe_memory_read_u32((mach_vm_address_t)funcDef + 0x24, &funcTypeValue)) {
+                type = (funcTypeValue <= 8) ? (uint8_t)funcTypeValue : 0;
+            }
 
             /* Log success for first few */
             if (s_diagLogCount < MAX_DIAG_LOGS) {
-                LOG_OSIRIS_DEBUG("SUCCESS: funcId=0x%08x -> '%s' (arity=%d)",
-                           funcId, name, arity);
+                LOG_OSIRIS_DEBUG("SUCCESS: funcId=0x%08x -> '%s' (arity=%d, type=%d)",
+                           funcId, name, arity, type);
                 s_diagLogCount++;
             }
 
@@ -508,6 +532,149 @@ int osi_func_get_info(const char *name, uint8_t *out_arity, uint8_t *out_type) {
     }
 
     return 0;
+}
+
+int osi_func_get_out_param_types(uint32_t funcId, OsiValueType *out_types, int max_types) {
+    if (!out_types || max_types <= 0) return 0;
+    if (!s_pfn_pFunctionData || !s_ppOsiFunctionMan || !*s_ppOsiFunctionMan) return 0;
+
+    // Get function definition
+    void *funcDef = s_pfn_pFunctionData(*s_ppOsiFunctionMan, funcId);
+    if (!funcDef) return 0;
+
+    // Read Signature pointer from funcDef + 0x18
+    void *signature = NULL;
+    if (!safe_memory_read_pointer((mach_vm_address_t)funcDef + 0x18, &signature) || !signature) {
+        return 0;
+    }
+
+    // Debug: Probe entire FunctionSignature structure to find OUT param info
+    LOG_OSIRIS_DEBUG("Probing FunctionSignature structure for funcId=0x%x:", funcId);
+    LOG_OSIRIS_DEBUG("  Signature ptr: 0x%llx", (unsigned long long)signature);
+
+    // Read first 64 bytes of signature
+    for (int i = 0; i < 8; i++) {
+        uint64_t val = 0;
+        safe_memory_read_u64((mach_vm_address_t)signature + (i * 8), &val);
+        LOG_OSIRIS_DEBUG("  +0x%02x: 0x%016llx", i * 8, val);
+    }
+
+    // Read OutParamList.Params pointer from signature + 0x18
+    void *outParamList = NULL;
+    if (!safe_memory_read_pointer((mach_vm_address_t)signature + 0x18, &outParamList)) {
+        return 0;
+    }
+
+    // Read OutParamList.Count from signature + 0x20
+    uint32_t outParamCount = 0;
+    if (!safe_memory_read_u32((mach_vm_address_t)signature + 0x20, &outParamCount)) {
+        return 0;
+    }
+
+    LOG_OSIRIS_DEBUG("  outParamList from +0x18: 0x%llx", (unsigned long long)outParamList);
+    LOG_OSIRIS_DEBUG("  outParamCount from +0x20: %u", outParamCount);
+
+    // Also probe the Params structure at +0x10
+    void *paramListStruct = NULL;
+    if (safe_memory_read_pointer((mach_vm_address_t)signature + 0x10, &paramListStruct) && paramListStruct) {
+        LOG_OSIRIS_DEBUG("  Params structure from +0x10: 0x%llx", (unsigned long long)paramListStruct);
+        LOG_OSIRIS_DEBUG("  Probing Params structure:");
+        for (int i = 0; i < 4; i++) {
+            uint64_t val = 0;
+            safe_memory_read_u64((mach_vm_address_t)paramListStruct + (i * 8), &val);
+            LOG_OSIRIS_DEBUG("    +0x%02x: 0x%016llx", i * 8, val);
+        }
+
+        // Read the param array pointer at +0x08
+        void *paramArray = NULL;
+        if (safe_memory_read_pointer((mach_vm_address_t)paramListStruct + 0x08, &paramArray) && paramArray) {
+            LOG_OSIRIS_DEBUG("  Param array from Params+0x08: 0x%llx", (unsigned long long)paramArray);
+            LOG_OSIRIS_DEBUG("  Probing param array (first 64 bytes):");
+            for (int i = 0; i < 8; i++) {
+                uint64_t val = 0;
+                safe_memory_read_u64((mach_vm_address_t)paramArray + (i * 8), &val);
+                LOG_OSIRIS_DEBUG("    +0x%02x: 0x%016llx", i * 8, val);
+            }
+
+            // Read the Item pointer at paramArray+0x00
+            void *itemPtr = NULL;
+            if (safe_memory_read_pointer((mach_vm_address_t)paramArray, &itemPtr) && itemPtr) {
+                LOG_OSIRIS_DEBUG("  Item from paramArray+0x00: 0x%llx", (unsigned long long)itemPtr);
+                LOG_OSIRIS_DEBUG("  Probing Item structure (first 48 bytes):");
+                for (int i = 0; i < 6; i++) {
+                    uint64_t val = 0;
+                    safe_memory_read_u64((mach_vm_address_t)itemPtr + (i * 8), &val);
+                    LOG_OSIRIS_DEBUG("    +0x%02x: 0x%016llx", i * 8, val);
+                }
+            }
+        }
+    }
+
+    // Limit to requested size
+    int numToRead = (outParamCount < (uint32_t)max_types) ? (int)outParamCount : max_types;
+    if (numToRead == 0) return 0;
+
+    // CORRECTED: Read parameter types from correct location
+    // Structure discovered via memory probing:
+    //   Signature+0x10 = Params structure pointer
+    //   Params+0x08 = pointer to param array
+    //   ParamArray[i]+0x00 = pointer to Item structure (each entry is 64 bytes)
+    //   Item+0x28 = Type field (uint64, values 1-6)
+
+    if (!paramListStruct) {
+        // Fallback if we couldn't read Params structure
+        LOG_OSIRIS_DEBUG("No paramListStruct, using fallback INTEGER types");
+        for (int i = 0; i < numToRead; i++) {
+            out_types[i] = OSI_TYPE_INTEGER;
+        }
+        return numToRead;
+    }
+
+    // Read param array pointer from Params+0x08
+    void *paramArray = NULL;
+    if (!safe_memory_read_pointer((mach_vm_address_t)paramListStruct + 0x08, &paramArray) || !paramArray) {
+        LOG_OSIRIS_DEBUG("Couldn't read paramArray, using fallback INTEGER types");
+        for (int i = 0; i < numToRead; i++) {
+            out_types[i] = OSI_TYPE_INTEGER;
+        }
+        return numToRead;
+    }
+
+    LOG_OSIRIS_DEBUG("Reading OUT param types from paramArray=0x%llx", (unsigned long long)paramArray);
+
+    // Read each parameter's type
+    for (int i = 0; i < numToRead; i++) {
+        // Read Item pointer from param array (each entry is 64 bytes based on probing)
+        void *itemPtr = NULL;
+        if (!safe_memory_read_pointer((mach_vm_address_t)paramArray + (i * 64), &itemPtr) || !itemPtr) {
+            out_types[i] = OSI_TYPE_INTEGER;
+            LOG_OSIRIS_DEBUG("  OUT param[%d]: couldn't read Item ptr, using INTEGER", i);
+            continue;
+        }
+
+        // Read Type from Item+0x28
+        uint64_t typeValue = 0;
+        if (safe_memory_read_u64((mach_vm_address_t)itemPtr + 0x28, &typeValue)) {
+            // Type value 6 appears to mean GUIDSTRING (same as 5)
+            // Map: 1->INTEGER, 2->INTEGER64, 3->REAL, 4->STRING, 5->GUIDSTRING, 6->GUIDSTRING
+            if (typeValue >= 1 && typeValue <= 6) {
+                if (typeValue == 6) {
+                    out_types[i] = OSI_TYPE_GUIDSTRING;
+                } else {
+                    out_types[i] = (OsiValueType)typeValue;
+                }
+                LOG_OSIRIS_DEBUG("  OUT param[%d]: type=%llu -> OsiType=%d", i, typeValue, out_types[i]);
+            } else {
+                out_types[i] = OSI_TYPE_INTEGER;
+                LOG_OSIRIS_DEBUG("  OUT param[%d]: type=%llu (invalid), using INTEGER", i, typeValue);
+            }
+        } else {
+            out_types[i] = OSI_TYPE_INTEGER;
+            LOG_OSIRIS_DEBUG("  OUT param[%d]: couldn't read type, using INTEGER", i);
+        }
+    }
+
+    return numToRead;
 }
 
 void osi_func_update_known_event_id(const char *name, uint32_t funcId) {

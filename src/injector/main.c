@@ -150,6 +150,7 @@ static void osi_dialog_request_stop(const char *dialog);
 static void *orig_InitGame = NULL;
 static void *orig_Load = NULL;
 static void *orig_Event = NULL;
+static void *orig_RegisterDIVFunctions = NULL;
 
 // Hook call counters
 static int initGame_call_count = 0;
@@ -160,12 +161,25 @@ static int event_call_count = 0;
 // Osiris Runtime State
 // ============================================================================
 
+// DivFunctions structure (from Windows BG3SE)
+// This contains the actual Call/Query functions that work for ALL funcIds
+typedef struct {
+    void *Unknown0;                    // +0x00
+    InternalCallFn Call;              // +0x08 - bool Call(uint32_t funcId, OsiArgumentDesc* args)
+    InternalQueryFn Query;            // +0x10 - bool Query(uint32_t funcId, OsiArgumentDesc* args)
+    void (*ErrorMessage)(const char*); // +0x18
+    void (*Assert)(bool, const char*, bool); // +0x20
+} DivFunctions;
+
 // Global function pointers (resolved at runtime)
-static InternalQueryFn pfn_InternalQuery = NULL;
+static InternalQueryFn pfn_InternalQuery = NULL;  // System queries only (funcId 100-107)
 static InternalCallFn pfn_InternalCall = NULL;
+static InternalQueryFn pfn_DivQuery = NULL;       // Real Query from DivFunctions (all funcIds)
+static InternalCallFn pfn_DivCall = NULL;         // Real Call from DivFunctions
 static pFunctionDataFn pfn_pFunctionData = NULL;
 static void *g_OsiFunctionMan = NULL;
 static void *g_COsiris = NULL;  // Captured from hook calls
+static DivFunctions *g_DivFunctions = NULL;  // Captured DivFunctions pointer
 
 // Global pointer to OsiFunctionMan from libOsiris
 static void **g_pOsiFunctionMan = NULL;  // Points to the global _OsiFunctionMan
@@ -249,6 +263,8 @@ static KnownFunction g_knownFunctions[] = {
     {"CharacterAddSpell", 0, 2, OSI_FUNC_CALL},
     {"DialogRequestStop", 0, 1, OSI_FUNC_CALL},
     {"StartDialog", 0, 4, OSI_FUNC_CALL},
+    {"TemplateAddTo", 0, 3, OSI_FUNC_CALL},
+    {"ItemToInventory", 0, 5, OSI_FUNC_CALL},
 
     // =========================================================================
     // Databases (OSI_FUNC_DATABASE = 4)
@@ -292,6 +308,12 @@ static const FunctionPattern g_osirisPatterns[] = {
         "_ZN7COsiris5EventEjP16COsiArgumentDesc",
         "F4 03 02 AA F3 03 01 AA 76 02 00 D0 C8 4A 4D 39 68 02 18 36 68 02 00 D0",
         28
+    },
+    {
+        "COsiris::RegisterDIVFunctions",
+        "_ZN7COsiris20RegisterDIVFunctionsEP19TOsirisInitFunction",
+        "20 00 C0 3D 00 00 80 3D 20 04 C0 3D 00 04 80 3D 28 10 40 F9 08 10 00 F9 C0 03 5F D6",
+        0  // Pattern at function start
     },
     { NULL, NULL, NULL, 0 }  // Sentinel
 };
@@ -1133,9 +1155,30 @@ static int osi_dynamic_call(lua_State *L) {
     uint8_t funcType = OSI_FUNC_UNKNOWN;
     osi_func_get_info(funcName, &arity, &funcType);
 
-    int numArgs = lua_gettop(L);
-    LOG_OSIRIS_DEBUG("Osi.%s: Called with %d args (funcId=0x%x, type=%s[%d])",
-                funcName, numArgs, funcId, osi_func_type_str(funcType), funcType);
+    int numLuaArgs = lua_gettop(L);
+
+    // For queries, allocate IN params + OUT params (arity is OUT param count)
+    // For calls/events, use Lua arg count (arity can be unreliable for calls)
+    int numArgs;
+    if (funcType == OSI_FUNC_QUERY || funcType == OSI_FUNC_SYSQUERY || funcType == OSI_FUNC_USERQUERY) {
+        // Query: IN params (from Lua) + OUT params (arity)
+        numArgs = numLuaArgs + arity;
+    } else {
+        // For calls/events: ALWAYS use Lua arg count, ignore arity
+        // Arity field is unreliable for call-type functions
+        numArgs = numLuaArgs;
+    }
+
+    LOG_OSIRIS_DEBUG("Osi.%s: Called with %d Lua args (funcId=0x%x, type=%s[%d], arity=%d, allocating %d args)",
+                funcName, numLuaArgs, funcId, osi_func_type_str(funcType), funcType, arity, numArgs);
+
+    // Safety check: validate numArgs is reasonable
+    if (numArgs < 0 || numArgs > 50) {
+        LOG_OSIRIS_ERROR("Osi.%s: Invalid numArgs=%d (funcType=%d, arity=%d, numLuaArgs=%d)",
+                    funcName, numArgs, funcType, arity, numLuaArgs);
+        lua_pushnil(L);
+        return 1;
+    }
 
     // Check if we have the required function pointers
     if (!pfn_InternalQuery && !pfn_InternalCall) {
@@ -1152,8 +1195,8 @@ static int osi_dynamic_call(lua_State *L) {
             return luaL_error(L, "Failed to allocate Osiris arguments");
         }
 
-        // Convert Lua arguments to Osiris arguments
-        for (int i = 0; i < numArgs; i++) {
+        // Convert Lua arguments to Osiris arguments (only for IN params)
+        for (int i = 0; i < numLuaArgs; i++) {
             int argIdx = i + 1;  // Lua indices start at 1
             int luaType = lua_type(L, argIdx);
 
@@ -1191,6 +1234,35 @@ static int osi_dynamic_call(lua_State *L) {
                 }
             }
         }
+
+        // Initialize OUT param slots for queries (indices numLuaArgs to numArgs-1)
+        // CRITICAL: OUT params need correct TypeId for query to succeed
+        if (funcType == OSI_FUNC_QUERY || funcType == OSI_FUNC_SYSQUERY || funcType == OSI_FUNC_USERQUERY) {
+            // Get actual OUT param types from function signature
+            OsiValueType outParamTypes[20];  // Max 20 OUT params
+            int numTypesRead = osi_func_get_out_param_types(funcId, outParamTypes, 20);
+
+            if (numTypesRead > 0 && numTypesRead == arity) {
+                // Use actual types from signature
+                for (int i = 0; i < arity; i++) {
+                    args[numLuaArgs + i].value.typeId = outParamTypes[i];
+
+                    // For string/GUID types, zero out the pointer - Osiris will manage memory
+                    if (outParamTypes[i] == OSI_TYPE_STRING || outParamTypes[i] == OSI_TYPE_GUIDSTRING) {
+                        args[numLuaArgs + i].value.stringVal = NULL;
+                    } else {
+                        // For numeric types, zero the value
+                        args[numLuaArgs + i].value.int32Val = 0;
+                    }
+                }
+            } else {
+                // Fallback: use INTEGER (common for boolean queries)
+                for (int i = numLuaArgs; i < numArgs; i++) {
+                    args[i].value.typeId = OSI_TYPE_INTEGER;
+                    args[i].value.int32Val = 0;
+                }
+            }
+        }
     }
 
     // Call the appropriate function based on type
@@ -1205,19 +1277,24 @@ static int osi_dynamic_call(lua_State *L) {
         case OSI_FUNC_QUERY:
         case OSI_FUNC_SYSQUERY:
         case OSI_FUNC_USERQUERY:
-            // Query types - use InternalQuery
-            if (pfn_InternalQuery) {
-                result = pfn_InternalQuery(funcId, args);
-                LOG_OSIRIS_DEBUG("Osi.%s: InternalQuery returned %d", funcName, result);
+            // Query types - use DivFunctions::Query if available (works for all funcIds)
+            // Otherwise fall back to InternalQuery (only works for funcIds 100-107)
+            if (pfn_DivQuery) {
+                LOG_OSIRIS_DEBUG("Osi.%s: Calling DivFunctions::Query(funcId=0x%x, numArgs=%d)", funcName, funcId, numArgs);
 
-                if (result && numArgs > 0) {
-                    // Query succeeded - return all argument values (OUT params filled)
+                result = pfn_DivQuery(funcId, args);
+                LOG_OSIRIS_DEBUG("Osi.%s: DivQuery returned %d", funcName, result);
+
+                if (result && arity > 0) {
+                    // Query succeeded - return OUT params only (skip IN params)
+                    // OUT params start at index numLuaArgs
                     int returnCount = 0;
-                    for (int i = 0; i < numArgs; i++) {
+                    for (int i = numLuaArgs; i < numArgs; i++) {
                         osi_value_to_lua(L, &args[i].value);
                         returnCount++;
                     }
-                    LOG_OSIRIS_DEBUG("Osi.%s: Returning %d values from query", funcName, returnCount);
+                    LOG_OSIRIS_DEBUG("Osi.%s: Returning %d OUT values from query (skipped %d IN params)",
+                                funcName, returnCount, numLuaArgs);
                     return returnCount;
                 } else if (result) {
                     // Query succeeded but no args - return true
@@ -1225,6 +1302,27 @@ static int osi_dynamic_call(lua_State *L) {
                     return 1;
                 } else {
                     // Query failed - return nil
+                    LOG_OSIRIS_DEBUG("Osi.%s: Query failed (DivQuery returned 0)", funcName);
+                    lua_pushnil(L);
+                    return 1;
+                }
+            } else if (pfn_InternalQuery) {
+                // Fallback to InternalQuery (limited to funcIds 100-107)
+                LOG_OSIRIS_DEBUG("Osi.%s: Using InternalQuery fallback (funcId=0x%x)", funcName, funcId);
+                result = pfn_InternalQuery(funcId, args);
+                LOG_OSIRIS_DEBUG("Osi.%s: InternalQuery returned %d", funcName, result);
+
+                if (result && arity > 0) {
+                    int returnCount = 0;
+                    for (int i = numLuaArgs; i < numArgs; i++) {
+                        osi_value_to_lua(L, &args[i].value);
+                        returnCount++;
+                    }
+                    return returnCount;
+                } else if (result) {
+                    lua_pushboolean(L, 1);
+                    return 1;
+                } else {
                     lua_pushnil(L);
                     return 1;
                 }
@@ -1233,21 +1331,25 @@ static int osi_dynamic_call(lua_State *L) {
 
         case OSI_FUNC_CALL:
         case OSI_FUNC_SYSCALL:
-            // Call types - use InternalCall
-            if (pfn_InternalCall) {
-                result = pfn_InternalCall(funcId, (void *)args);
-                LOG_OSIRIS_DEBUG("Osi.%s: InternalCall returned %d", funcName, result);
-                // Calls don't return values
-                return 0;
-            }
-            break;
-
         case OSI_FUNC_EVENT:
         case OSI_FUNC_PROC:
-            // Event/Proc types - these trigger events, use InternalCall
-            if (pfn_InternalCall) {
+            // Call types - use DivFunctions::Call if available (works for all funcIds)
+            // Otherwise fall back to InternalCall (only works for funcIds 100-107)
+            if (pfn_DivCall) {
+                LOG_OSIRIS_DEBUG("Osi.%s: Calling DivFunctions::Call(funcId=0x%x, args=%p)", funcName, funcId, (void*)args);
+
+                result = pfn_DivCall(funcId, args);
+                LOG_OSIRIS_DEBUG("Osi.%s: DivCall returned %d", funcName, result);
+
+                // Calls don't return values
+                return 0;
+            } else if (pfn_InternalCall) {
+                // Fallback to InternalCall (limited to funcIds 100-107)
+                LOG_OSIRIS_DEBUG("Osi.%s: Calling InternalCall(funcId=0x%x, args=%p) [FALLBACK]", funcName, funcId, (void*)args);
+
                 result = pfn_InternalCall(funcId, (void *)args);
-                LOG_OSIRIS_DEBUG("Osi.%s: Event/Proc dispatch returned %d", funcName, result);
+                LOG_OSIRIS_DEBUG("Osi.%s: InternalCall returned %d", funcName, result);
+
                 return 0;
             }
             break;
@@ -1645,6 +1747,7 @@ static void overlay_command_handler(const char *command) {
  */
 static void overlay_toggle_hotkey(void *userData) {
     (void)userData;
+    LOG_CONSOLE_DEBUG("Ctrl+` hotkey triggered - toggling overlay");
     overlay_toggle();
 }
 
@@ -1823,9 +1926,27 @@ static void fake_InitGame(void *thisPtr) {
 
     // Enumerate Osiris functions after initialization (only once)
     static int functions_enumerated = 0;
-    if (!functions_enumerated && g_pOsiFunctionMan && *g_pOsiFunctionMan) {
+    if (!functions_enumerated) {
         functions_enumerated = 1;
-        osi_func_enumerate();
+
+        if (g_pOsiFunctionMan && *g_pOsiFunctionMan) {
+            // Full enumeration if OsiFunctionMan is available
+            LOG_OSIRIS_INFO("Starting full Osiris function enumeration...");
+            osi_func_enumerate();
+        } else {
+            // Fallback: probe for known important functions by ID ranges
+            LOG_OSIRIS_INFO("OsiFunctionMan not available (0x%p), trying limited probe...",
+                          g_pOsiFunctionMan ? *g_pOsiFunctionMan : NULL);
+
+            // Try to probe common function ID ranges
+            // BG3 Osiris function IDs typically range from 1-3000
+            for (uint32_t id = 1; id < 500; id++) {
+                osi_func_cache_by_id(id);
+            }
+
+            int discovered = osi_func_get_cache_count();
+            LOG_OSIRIS_INFO("Limited probe discovered %d functions", discovered);
+        }
     }
 
     // Notify Lua that Osiris is initialized
@@ -1900,6 +2021,46 @@ static int fake_Load(void *thisPtr, void *smartBuf) {
 
         // Check stats system now that the game is loaded
         stats_manager_on_session_loaded();
+
+        LOG_OSIRIS_INFO("=== About to probe Osiris functions ===");
+
+        // Probe for Osiris functions now that everything is loaded
+        static int osiris_probe_done = 0;
+        LOG_OSIRIS_INFO("osiris_probe_done = %d", osiris_probe_done);
+
+        if (!osiris_probe_done) {
+            osiris_probe_done = 1;
+            LOG_OSIRIS_INFO("Starting Osiris function probe...");
+            LOG_OSIRIS_INFO("g_pOsiFunctionMan = 0x%p", g_pOsiFunctionMan);
+
+            void* osiManValue = NULL;
+            if (g_pOsiFunctionMan) {
+                osiManValue = *g_pOsiFunctionMan;
+                LOG_OSIRIS_INFO("*g_pOsiFunctionMan = 0x%p", osiManValue);
+            }
+
+            if (osiManValue != NULL) {
+                LOG_OSIRIS_INFO("Full enumeration path");
+                osi_func_enumerate();
+            } else {
+                LOG_OSIRIS_INFO("Limited probe path - OsiFunctionMan is NULL");
+
+                // Probe first 500 function IDs
+                int count_before = osi_func_get_cache_count();
+                LOG_OSIRIS_INFO("Cache count before probe: %d", count_before);
+
+                for (uint32_t id = 1; id < 500; id++) {
+                    osi_func_cache_by_id(id);
+                }
+
+                int discovered = osi_func_get_cache_count();
+                LOG_OSIRIS_INFO("Limited probe discovered %d functions (was %d)", discovered, count_before);
+            }
+        } else {
+            LOG_OSIRIS_INFO("Probe already done, skipping");
+        }
+
+        LOG_OSIRIS_INFO("=== Osiris probe complete ===");
 
         // Capture static data managers now that game data is loaded
         // This enables Ext.StaticData.GetAll() without Frida
@@ -2206,12 +2367,18 @@ static void dispatch_event_to_lua(const char *eventName, int arity,
                 arg = arg->nextParam;
             }
 
-            // Call the callback
+            // Call the callback in SERVER context (Osiris events are server-side)
+            LuaContext saved_context = lua_context_get();
+            lua_context_set(LUA_CONTEXT_SERVER);
+
             if (lua_pcall(L, pushed, 0, 0) != LUA_OK) {
                 LOG_OSIRIS_INFO("Callback error for %s: %s",
                            eventName, lua_tostring(L, -1));
                 lua_pop(L, 1);
             }
+
+            // Restore previous context
+            lua_context_set(saved_context);
 
             // End lifetime scope - all userdata created in callback become invalid
             lifetime_lua_end_scope(L);
@@ -2410,6 +2577,37 @@ static void fake_Event(void *thisPtr, uint32_t funcId, OsiArgumentDesc *args) {
 }
 
 /**
+ * Hooked COsiris::RegisterDIVFunctions - captures DivFunctions pointer
+ * Signature: void COsiris::RegisterDIVFunctions(DivFunctions* functions)
+ */
+static void fake_RegisterDIVFunctions(void *thisPtr, DivFunctions *functions) {
+    LOG_OSIRIS_INFO("=== RegisterDIVFunctions called! ===");
+
+    if (functions) {
+        LOG_OSIRIS_INFO("DivFunctions structure at: %p", (void*)functions);
+        LOG_OSIRIS_INFO("  Call:  %p", (void*)functions->Call);
+        LOG_OSIRIS_INFO("  Query: %p", (void*)functions->Query);
+        LOG_OSIRIS_INFO("  Error: %p", (void*)functions->ErrorMessage);
+        LOG_OSIRIS_INFO("  Assert: %p", (void*)functions->Assert);
+
+        // Save the DivFunctions pointer and function pointers
+        g_DivFunctions = functions;
+        pfn_DivCall = functions->Call;
+        pfn_DivQuery = functions->Query;
+
+        LOG_OSIRIS_INFO("Captured DivFunctions! Queries should now work for all funcIds.");
+    } else {
+        LOG_OSIRIS_WARN("RegisterDIVFunctions called with NULL pointer!");
+    }
+
+    // Call original function
+    typedef void (*RegisterDIVFunctionsFn)(void*, DivFunctions*);
+    if (orig_RegisterDIVFunctions) {
+        ((RegisterDIVFunctionsFn)orig_RegisterDIVFunctions)(thisPtr, functions);
+    }
+}
+
+/**
  * Enumerate all loaded dynamic libraries
  * This helps us understand what's loaded and find libOsiris.dylib
  */
@@ -2440,6 +2638,94 @@ static void enumerate_loaded_images(void) {
  * This must be called even if hooks are already installed, because
  * ASLR changes addresses between game launches.
  */
+/**
+ * Search for DivFunctions struct in Osiris memory
+ * DivFunctions contains the real Call/Query functions that work for ALL funcIds
+ */
+static bool find_divfunctions_runtime(void *function_in_osiris) {
+    if (!function_in_osiris) return false;
+
+    // Get Osiris library info using a known function address
+    Dl_info info;
+    if (dladdr(function_in_osiris, &info) == 0 || !info.dli_fbase) {
+        LOG_OSIRIS_WARN("Failed to get Osiris library base address");
+        return false;
+    }
+
+    // Get library size from Mach-O header
+    struct mach_header_64 *header = (struct mach_header_64 *)info.dli_fbase;
+    if (header->magic != MH_MAGIC_64) {
+        LOG_OSIRIS_WARN("Invalid Mach-O magic");
+        return false;
+    }
+
+    // Find __DATA segment size (DivFunctions should be in __DATA)
+    struct load_command *lc = (struct load_command *)((uintptr_t)header + sizeof(struct mach_header_64));
+    uintptr_t data_start = 0;
+    size_t data_size = 0;
+
+    for (uint32_t i = 0; i < header->ncmds; i++) {
+        if (lc->cmd == LC_SEGMENT_64) {
+            struct segment_command_64 *seg = (struct segment_command_64 *)lc;
+            if (strcmp(seg->segname, "__DATA") == 0 || strcmp(seg->segname, "__DATA_CONST") == 0) {
+                data_start = (uintptr_t)info.dli_fbase + seg->vmaddr;
+                data_size = seg->vmsize;
+                LOG_OSIRIS_DEBUG("Found %s segment: base=%p, size=0x%lx", seg->segname,
+                            (void*)data_start, (unsigned long)data_size);
+                break;
+            }
+        }
+        lc = (struct load_command *)((uintptr_t)lc + lc->cmdsize);
+    }
+
+    if (data_start == 0 || data_size == 0) {
+        LOG_OSIRIS_WARN("Failed to find __DATA segment");
+        return false;
+    }
+
+    LOG_OSIRIS_DEBUG("Searching for DivFunctions in __DATA segment...");
+
+    // Scan for DivFunctions pattern
+    uintptr_t end = data_start + data_size;
+    for (uintptr_t addr = data_start; addr < end - 0x28; addr += 8) {
+        void **potential = (void **)addr;
+
+        // Read potential function pointers
+        void *call_ptr = potential[1];      // +0x08
+        void *query_ptr = potential[2];     // +0x10
+        void *error_ptr = potential[3];     // +0x18
+
+        // Check if pointers look valid (within Osiris __TEXT)
+        uintptr_t text_base = (uintptr_t)info.dli_fbase;
+        uintptr_t text_end = text_base + 0x1000000; // Assume max 16MB code
+
+        if ((uintptr_t)call_ptr >= text_base && (uintptr_t)call_ptr < text_end &&
+            (uintptr_t)query_ptr >= text_base && (uintptr_t)query_ptr < text_end &&
+            (uintptr_t)error_ptr >= text_base && (uintptr_t)error_ptr < text_end &&
+            ((uintptr_t)call_ptr & 0x3) == 0 &&    // 4-byte aligned
+            ((uintptr_t)query_ptr & 0x3) == 0 &&
+            query_ptr != call_ptr) {                // Different functions
+
+                LOG_OSIRIS_DEBUG("  Potential DivFunctions at %p:", (void*)addr);
+                LOG_OSIRIS_DEBUG("    Call:  %p", call_ptr);
+                LOG_OSIRIS_DEBUG("    Query: %p", query_ptr);
+                LOG_OSIRIS_DEBUG("    Error: %p", error_ptr);
+
+                g_DivFunctions = (DivFunctions *)addr;
+                pfn_DivCall = (InternalCallFn)call_ptr;
+                pfn_DivQuery = (InternalQueryFn)query_ptr;
+
+                LOG_OSIRIS_INFO("Found DivFunctions at %p!", (void*)addr);
+                LOG_OSIRIS_INFO("  Call:  %p", (void*)pfn_DivCall);
+                LOG_OSIRIS_INFO("  Query: %p", (void*)pfn_DivQuery);
+                return true;
+        }
+    }
+
+    LOG_OSIRIS_WARN("DivFunctions not found in Osiris memory");
+    return false;
+}
+
 static void resolve_osiris_function_pointers(void *osiris) {
     if (!osiris) return;
 
@@ -2474,6 +2760,13 @@ static void resolve_osiris_function_pointers(void *osiris) {
     if (g_pOsiFunctionMan) {
         LOG_OSIRIS_DEBUG("  OsiFunctionMan instance: %p", *g_pOsiFunctionMan);
     }
+
+    // Search for DivFunctions (contains real Call/Query for all funcIds)
+    // DISABLED: Runtime search causes crashes due to unsafe memory access
+    // TODO: Use Ghidra to find RegisterDIVFunctions and add pattern scanning
+    // if (pfn_pFunctionData) {
+    //     find_divfunctions_runtime((void*)pfn_pFunctionData);
+    // }
 }
 
 /**
@@ -2557,10 +2850,18 @@ static void install_hooks(void) {
         LOG_HOOKS_WARN(" InternalCall not found");
     }
 
+    // Resolve RegisterDIVFunctions (to capture DivFunctions pointer)
+    void *registerDivAddr = resolve_osiris_symbol(osiris, &g_osirisPatterns[3]);
+    if (!registerDivAddr) {
+        LOG_HOOKS_WARN(" RegisterDIVFunctions not found (queries will use InternalQuery fallback)");
+    }
+
     LOG_OSIRIS_DEBUG("  InternalQuery: %p%s", (void*)pfn_InternalQuery,
                 pfn_InternalQuery ? "" : " (NOT FOUND)");
     LOG_OSIRIS_DEBUG("  InternalCall: %p%s", (void*)pfn_InternalCall,
                 pfn_InternalCall ? "" : " (NOT FOUND)");
+    LOG_OSIRIS_DEBUG("  RegisterDIVFunctions: %p%s", (void*)registerDivAddr,
+                registerDivAddr ? "" : " (NOT FOUND)");
 
     int hook_count = 0;
 
@@ -2603,7 +2904,20 @@ static void install_hooks(void) {
         LOG_HOOKS_DEBUG("  COsiris::Event not found, skipping");
     }
 
-    LOG_HOOKS_INFO("Hooks installed: %d/3", hook_count);
+    // Hook COsiris::RegisterDIVFunctions - captures DivFunctions pointer
+    if (registerDivAddr) {
+        int result = DobbyHook(registerDivAddr, (void *)fake_RegisterDIVFunctions, &orig_RegisterDIVFunctions);
+        if (result == 0) {
+            LOG_HOOKS_INFO("  COsiris::RegisterDIVFunctions hooked successfully (orig: %p)", orig_RegisterDIVFunctions);
+            hook_count++;
+        } else {
+            LOG_HOOKS_ERROR(" Failed to hook COsiris::RegisterDIVFunctions (error: %d)", result);
+        }
+    } else {
+        LOG_HOOKS_DEBUG("  COsiris::RegisterDIVFunctions not found, skipping");
+    }
+
+    LOG_HOOKS_INFO("Hooks installed: %d/4", hook_count);
     hooks_installed = 1;
 
     // Initialize Entity System

@@ -104,6 +104,17 @@ uint32_t osi_func_lookup_id(const char *name);
 int osi_func_get_info(const char *name, uint8_t *out_arity, uint8_t *out_type);
 
 /**
+ * Get OUT parameter types for a function by ID.
+ * Reads from FunctionSignature->OutParamList.Params
+ *
+ * @param funcId Function ID to look up
+ * @param out_types Array to store types (must be at least arity size)
+ * @param max_types Maximum number of types to read
+ * @return Number of OUT param types read, or 0 on failure
+ */
+int osi_func_get_out_param_types(uint32_t funcId, OsiValueType *out_types, int max_types);
+
+/**
  * Update a known event's function ID when discovered at runtime.
  * This fixes placeholder entries (funcId=0) in the known events table.
  */
